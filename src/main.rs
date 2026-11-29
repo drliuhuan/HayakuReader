@@ -137,7 +137,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             let path = PathBuf::from(argument);
             launch_paths.push_back(std::path::absolute(&path)?);
         }
-        if platform::check_manual_update(&data)? {
+        if platform::check_manual_update(
+            &data,
+            launch_paths.iter().map(|path| path.as_os_str().to_owned()),
+        )? {
             return Ok(());
         }
         let Some(instance_lock) = acquire_instance_lock(&data.join("instance.lock"), wait_for_lock)? else {

@@ -172,8 +172,28 @@ fn is_alpha_version(version: &str) -> bool {
     })
 }
 
-fn should_trigger_manual_update(candidate: &str, previous: &str) -> bool {
-    is_alpha_version(candidate) || is_newer_version(candidate, previous)
+fn should_trigger_manual_update(candidate: &str, previous: &str, binary_changed: bool) -> bool {
+    is_alpha_version(candidate)
+        || is_newer_version(candidate, previous)
+        || (binary_changed
+            && (previous.is_empty()
+                || parse_version(candidate)
+                    .zip(parse_version(previous))
+                    .is_some_and(|(candidate, previous)| candidate == previous)))
+}
+
+fn installed_command(
+    target: &Path,
+    paths: impl IntoIterator<Item = std::ffi::OsString>,
+    wait_for_lock: bool,
+) -> io::Result<Command> {
+    let mut command = Command::new(target);
+    command.current_dir(target.parent().ok_or(io::ErrorKind::InvalidInput)?);
+    if wait_for_lock {
+        command.arg("--relaunch");
+    }
+    command.args(paths);
+    Ok(command)
 }
 
 pub fn record_version(app_data: &Path) -> io::Result<()> {
@@ -200,7 +220,10 @@ pub fn cleanup_updates(data: &Path) {
     }
 }
 
-pub fn check_manual_update(data: &Path) -> io::Result<bool> {
+pub fn check_manual_update(
+    data: &Path,
+    paths: impl IntoIterator<Item = std::ffi::OsString>,
+) -> io::Result<bool> {
     if installed() {
         return Ok(false);
     }
@@ -208,43 +231,53 @@ pub fn check_manual_update(data: &Path) -> io::Result<bool> {
     if !target.is_file() {
         return Ok(false);
     }
-    let force_alpha = is_alpha_version(VERSION);
-    let previous: String = if force_alpha {
-        read_json(&data.join("installed-version.json")).unwrap_or_default()
-    } else {
-        read_json(&data.join("installed-version.json"))?
-    };
-    if !should_trigger_manual_update(VERSION, &previous) {
-        Command::new(target)
-            .args(std::env::args_os().skip(1))
-            .spawn()?;
+    let source = std::env::current_exe()?;
+    let binary_changed =
+        crate::storage::file_digest(&source)? != crate::storage::file_digest(&target)?;
+    let previous: String = read_json(&data.join("installed-version.json")).unwrap_or_default();
+    if !should_trigger_manual_update(VERSION, &previous, binary_changed) {
+        installed_command(&target, paths, false)?.spawn()?;
         return Ok(true);
     }
-    let accepted = force_alpha
+    let same_version_rebuild = binary_changed
+        && parse_version(VERSION)
+            .zip(parse_version(&previous))
+            .is_some_and(|(candidate, previous)| candidate == previous);
+    let description = if same_version_rebuild {
+        format!("检测到版本号同为 {VERSION}，但 EXE 文件的 SHA-256 不同。\n\n是否关闭旧实例，替换用户目录中的副本，并启动更新后的 HayakuReader？")
+    } else {
+        format!(
+            "是否将用户目录中的 HayakuReader 从 {} 更新为 {VERSION}？\n\n确认后将关闭旧实例，替换并启动用户目录中的副本。",
+            if previous.is_empty() { "未知版本" } else { &previous }
+        )
+    };
+    let accepted = (is_alpha_version(VERSION) && !same_version_rebuild)
         || rfd::MessageDialog::new()
             .set_title("HayakuReader")
-            .set_description(format!(
-                "Update the installed HayakuReader from {previous} to {VERSION}?"
-            ))
+            .set_description(description)
             .set_buttons(rfd::MessageButtons::YesNo)
             .show()
             == rfd::MessageDialogResult::Yes;
     if accepted {
         let staging = data.join(format!("update-{}.exe", Uuid::new_v4()));
-        copy_binary(&std::env::current_exe()?, &staging)?;
+        copy_binary(&source, &staging)?;
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(data.join("instance.lock"))?;
-        if matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-            fs::write(data.join("request-restart"), [])?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                fs::write(data.join("request-restart"), [])?;
+            }
+            Err(error) => return Err(error.into()),
         }
         drop(lock);
         Command::new(staging)
             .args(["--apply-update", VERSION])
-            .args(std::env::args_os().skip(1))
+            .args(paths)
             .spawn()?;
     }
     Ok(true)
@@ -977,7 +1010,7 @@ pub fn bring_current_process_window_to_front() {
 pub fn restart(request: Restart) -> io::Result<()> {
     match request {
         Restart::Installed => {
-            Command::new(installed_path()?).arg("--relaunch").spawn()?;
+            installed_command(&installed_path()?, [], true)?.spawn()?;
         }
         Restart::Update { executable } => {
             Command::new(executable)
@@ -1040,9 +1073,33 @@ pub fn apply_update(
             return Ok(());
         }
     }
+    let mut launch = finish_update(data, &source, &target, paths)?;
     drop(lock);
-    Command::new(target).args(paths).spawn()?;
+    launch.spawn()?;
     Ok(())
+}
+
+fn finish_update(
+    data: &Path,
+    source: &Path,
+    target: &Path,
+    paths: impl IntoIterator<Item = std::ffi::OsString>,
+) -> io::Result<Command> {
+    if crate::storage::file_digest(source)? != crate::storage::file_digest(target)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "更新后的 EXE 文件校验失败",
+        ));
+    }
+    write_json(&data.join("installed-version.json"), &VERSION)?;
+    // The old process may have exited before consuming the restart request.
+    // Clear it while holding the instance lock so the new process stays open.
+    match fs::remove_file(data.join("request-restart")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    installed_command(target, paths, true)
 }
 
 pub fn report_replace_failure(error: &dyn std::error::Error) {
@@ -1301,6 +1358,52 @@ mod tests {
     }
 
     #[test]
+    fn same_version_rebuilds_prompt_without_downgrading_stable_installations() {
+        assert!(should_trigger_manual_update("0.3.2", "0.3.2", true));
+        assert!(should_trigger_manual_update("v0.3.2", "0.3.2", true));
+        assert!(should_trigger_manual_update("0.3.2+new", "0.3.2+old", true));
+        assert!(!should_trigger_manual_update("0.3.2", "0.3.2", false));
+        assert!(!should_trigger_manual_update("0.3.1", "0.3.2", true));
+        assert!(should_trigger_manual_update("0.3.3", "0.3.2", false));
+        assert!(should_trigger_manual_update("0.3.2", "", true));
+        assert!(!should_trigger_manual_update("0.3.2", "", false));
+    }
+
+    #[test]
+    fn replaced_binary_is_verified_and_relaunched_from_install_directory() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        fs::create_dir(&data)?;
+        let source = data.join("update-test.exe");
+        let target = dir.path().join("Programs/HayakuReader/HayakuReader.exe");
+        fs::write(&source, b"new binary with the same version")?;
+        copy_binary(&source, &target)?;
+        fs::write(&target, b"old binary with the same version")?;
+        fs::write(data.join("request-restart"), [])?;
+        assert!(finish_update(&data, &source, &target, []).is_err());
+        assert!(data.join("request-restart").exists());
+        assert!(!data.join("installed-version.json").exists());
+
+        copy_binary(&source, &target)?;
+        let document = dir.path().join("document with spaces.pdf").into_os_string();
+        let command = finish_update(&data, &source, &target, [document.clone()])?;
+        assert_eq!(command.get_program(), target.as_os_str());
+        assert_eq!(command.get_current_dir(), target.parent());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("--relaunch"), document.as_os_str()]
+        );
+        assert!(!data.join("request-restart").exists());
+        assert_eq!(
+            read_json::<String>(&data.join("installed-version.json"))?,
+            VERSION
+        );
+        // No stale restart request must also be a successful update.
+        drop(finish_update(&data, &source, &target, [])?);
+        Ok(())
+    }
+
+    #[test]
     fn alpha_versions_force_manual_update_even_without_version_bump() {
         assert!(is_alpha_version("0.3.0-alpha.7"));
         assert!(is_alpha_version("0.3.0-alpha"));
@@ -1311,12 +1414,12 @@ mod tests {
         assert!(!is_alpha_version("0.3.0-beta.1"));
         assert!(!is_alpha_version("0.3.0-rc.1"));
 
-        assert!(should_trigger_manual_update("0.3.0-alpha.7", "0.3.0-alpha.7"));
-        assert!(should_trigger_manual_update("0.3.0-alpha.6", "0.3.0-alpha.7"));
-        assert!(should_trigger_manual_update("0.3.0-alpha.7", ""));
+        assert!(should_trigger_manual_update("0.3.0-alpha.7", "0.3.0-alpha.7", false));
+        assert!(should_trigger_manual_update("0.3.0-alpha.6", "0.3.0-alpha.7", false));
+        assert!(should_trigger_manual_update("0.3.0-alpha.7", "", false));
 
-        assert!(!should_trigger_manual_update("0.3.0-beta.1", "0.3.0-beta.1"));
-        assert!(!should_trigger_manual_update("0.3.0", "0.3.0"));
-        assert!(should_trigger_manual_update("0.3.1", "0.3.0"));
+        assert!(!should_trigger_manual_update("0.3.0-beta.1", "0.3.0-beta.1", false));
+        assert!(!should_trigger_manual_update("0.3.0", "0.3.0", false));
+        assert!(should_trigger_manual_update("0.3.1", "0.3.0", false));
     }
 }
