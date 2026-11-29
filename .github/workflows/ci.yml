@@ -19,10 +19,13 @@ jobs:
         run: cargo test --locked --no-fail-fast
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check print page geometry
+        shell: pwsh
+        run: ./scripts/test-print-geometry.ps1
 
   build-exe:
     needs: check
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/v2-native'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name != 'pull_request' && github.ref == 'refs/heads/v2-native')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

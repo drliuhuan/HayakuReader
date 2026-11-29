@@ -29,6 +29,7 @@ public class LogicalPage : IDisposable {
 }
 public class NoteItem { public LocatedMark mark; public List<string> lines; public float Height; }
 public class Sheet { public LogicalPage page; public List<NoteItem> notes=new List<NoteItem>(); }
+public class SheetGeometry { public float paper_width,paper_height; }
 public static class ReaderPrintEngine {
  static JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue,RecursionLimit=100};}
  static T Read<T>(string path){return Json().Deserialize<T>(File.ReadAllText(path,Encoding.UTF8));}
@@ -56,6 +57,7 @@ public static class ReaderPrintEngine {
   var pages=new List<LogicalPage>();
   for(int index=0;index<source.pages.Length;index++){
    var part=source.pages[index];
+   if(!source.reflow){width=(int)Math.Round(part.width*150/72);height=(int)Math.Round(part.height*150/72);}
    var page=new LogicalPage{file=part.image,source_index=index,width=width,height=height,
      image_rect=FitRect(part.width,part.height,new RectangleF(0,0,width,height))};
    foreach(var mark in part.marks){var located=page.Locate(mark);foreach(var rect in mark.rects){var d=page.image_rect;located.rects.Add(new RectangleF(d.X+rect[0]/part.width*d.Width,d.Y+rect[1]/part.height*d.Height,rect[2]/part.width*d.Width,rect[3]/part.height*d.Height));}}
@@ -63,10 +65,11 @@ public static class ReaderPrintEngine {
   }return pages;
  }
  static Color Highlight(string name){switch(name){case "green":return Color.FromArgb(80,70,210,100);case "blue":return Color.FromArgb(80,70,160,240);case "pink":return Color.FromArgb(80,240,100,170);default:return Color.FromArgb(90,255,220,50);}}
- static List<Sheet> Plan(List<LogicalPage> pages,bool notes,int width,int height,Font noteFont){
+ static List<Sheet> Plan(List<LogicalPage> pages,bool notes,int width,int height,Font noteFont,bool reflow){
   var sheets=new List<Sheet>();
   foreach(var page in pages){
    var sheet=new Sheet{page=page};float used=32;
+   if(!reflow){width=(int)(page.width*0.25);height=page.height;}
    if(notes)using(var measuring=new Bitmap(1,1))using(var g=Graphics.FromImage(measuring)){
     float lineHeight=noteFont.GetHeight(g)*1.3f;int maxLines=Math.Max(1,(int)((height-64)/lineHeight));
     foreach(var mark in page.marks.Where(m=>m.mark.kind=="note"&&!String.IsNullOrWhiteSpace(m.mark.text))){
@@ -94,21 +97,23 @@ public static class ReaderPrintEngine {
  public static void Render(string job,string settingsFile,string directory,int pageStart,int pageCount){
   var source=Read<PrintSource>(job);var settings=Read<ReaderPrintSettings>(settingsFile);
   int pw,ph;Paper(settings.paper,out pw,out ph);if(settings.landscape){int swap=pw;pw=ph;ph=swap;}
-  int width=(int)(pw*1.5),height=(int)(ph*1.5),margin=(int)(settings.margin_mm/25.4*150);
+  int width=(int)(pw*1.5),height=(int)(ph*1.5),margin=source.reflow?(int)(settings.margin_mm/25.4*150):0;
   int contentWidth=width-margin*2,contentHeight=height-margin*2;
   int column=(int)(contentWidth*0.25),gap=24;
   int layoutWidth=source.reflow&&settings.notes?contentWidth-column-gap:contentWidth;
   var pages=Paginate(source,layoutWidth,contentHeight,directory);
   using(var noteFont=new Font("Microsoft YaHei",19,FontStyle.Regular,GraphicsUnit.Pixel)){
-   var sheets=Plan(pages,settings.notes,column,contentHeight,noteFont);
+   var sheets=Plan(pages,settings.notes,column,contentHeight,noteFont,source.reflow);
    // The range is allowed to be incomplete while typing. Printing validates it strictly.
    int[] selected;try{selected=Range(settings.range,sheets.Count);}catch{selected=Enumerable.Range(0,sheets.Count).ToArray();}
    var names=new List<string>();
    var layout=new List<object>();
    for(int i=0;i<sheets.Count;i++){
     var sheet=sheets[i];int ordinal=Array.IndexOf(selected,i);if(ordinal<0)ordinal=i;
+    if(!source.reflow){width=sheet.page.width;height=sheet.page.height;contentWidth=width;contentHeight=height;column=(int)(contentWidth*0.25);layoutWidth=contentWidth;}
     bool left=settings.first_note_left^(settings.duplex!=0&&ordinal%2==1);
-    layout.Add(new { page=i+1, note_left=left, notes=sheet.notes.Count, note_characters=sheet.notes.Sum(n=>n.lines.Sum(line=>line.Length)), content_x=margin+(settings.notes&&left?column+gap:0), content_y=margin, source_page=sheet.page.source_index, reflow=source.reflow, body_width=layoutWidth, body_height=contentHeight });
+    var original=source.pages[sheet.page.source_index];
+    layout.Add(new { page=i+1, paper_width=source.reflow?pw:original.width*100/72, paper_height=source.reflow?ph:original.height*100/72, note_left=left, notes=sheet.notes.Count, note_characters=sheet.notes.Sum(n=>n.lines.Sum(line=>line.Length)), content_x=margin+(settings.notes&&left?column+gap:0), content_y=margin, source_page=sheet.page.source_index, reflow=source.reflow, body_width=layoutWidth, body_height=contentHeight });
     string name=String.Format("page-{0:D5}.png",i+1);names.Add(name);
     if(i<pageStart||i>=pageStart+pageCount)continue;
     using(var bitmap=new Bitmap(width,height,PixelFormat.Format32bppArgb))using(var g=Graphics.FromImage(bitmap)){
@@ -131,7 +136,7 @@ public static class ReaderPrintEngine {
        cursor=y+note.Height;remaining-=note.Height;
       }
      }
-     using(var footer=new Font("Segoe UI",14,FontStyle.Regular,GraphicsUnit.Pixel)){string label=(i+1)+" / "+sheets.Count;g.DrawString(label,footer,Brushes.Gray,new PointF(width/2f-20,height-margin+4));}
+     if(source.reflow)using(var footer=new Font("Segoe UI",14,FontStyle.Regular,GraphicsUnit.Pixel)){string label=(i+1)+" / "+sheets.Count;g.DrawString(label,footer,Brushes.Gray,new PointF(width/2f-20,height-margin+4));}
      if(!settings.color){using(var gray=new Bitmap(width,height))using(var gg=Graphics.FromImage(gray))using(var attributes=new ImageAttributes()){
       var matrix=new ColorMatrix(new float[][]{new float[]{.299f,.299f,.299f,0,0},new float[]{.587f,.587f,.587f,0,0},new float[]{.114f,.114f,.114f,0,0},new float[]{0,0,0,1,0},new float[]{0,0,0,0,1}});attributes.SetColorMatrix(matrix);gg.DrawImage(bitmap,new Rectangle(0,0,width,height),0,0,width,height,GraphicsUnit.Pixel,attributes);gg.Flush();using(var copy=(Bitmap)gray.Clone()){g.Clear(Color.White);g.DrawImageUnscaled(copy,0,0);}
      }}
@@ -154,7 +159,15 @@ public static class ReaderPrintEngine {
    if(!String.IsNullOrEmpty(settings.output)){document.PrinterSettings.PrintToFile=true;document.PrinterSettings.PrintFileName=settings.output;}
    int pw,ph;Paper(settings.paper,out pw,out ph);document.DefaultPageSettings.PaperSize=new PaperSize(settings.paper,pw,ph);
    document.DefaultPageSettings.Landscape=settings.landscape;document.DefaultPageSettings.Color=settings.color;document.DefaultPageSettings.Margins=new Margins(0,0,0,0);
-   int current=0;document.PrintPage+=(sender,args)=>{
+   var layout=Read<SheetGeometry[]>(Path.Combine(directory,"layout.json"));
+   int current=0;
+   document.QueryPageSettings+=(sender,args)=>{
+    var sheet=layout[pages[current]];bool landscape=sheet.paper_width>sheet.paper_height;
+    int w=(int)Math.Round(landscape?sheet.paper_height:sheet.paper_width),h=(int)Math.Round(landscape?sheet.paper_width:sheet.paper_height);
+    var paper=document.PrinterSettings.PaperSizes.Cast<PaperSize>().FirstOrDefault(p=>Math.Abs(p.Width-w)<=1&&Math.Abs(p.Height-h)<=1);
+    args.PageSettings.PaperSize=paper??new PaperSize("Document",w,h);args.PageSettings.Landscape=landscape;
+   };
+   document.PrintPage+=(sender,args)=>{
     using(var image=Image.FromFile(Path.Combine(directory,names[pages[current]]))){
      args.Graphics.TranslateTransform(-args.PageSettings.HardMarginX,-args.PageSettings.HardMarginY);
      args.Graphics.DrawImage(image,new RectangleF(0,0,args.PageBounds.Width,args.PageBounds.Height));
