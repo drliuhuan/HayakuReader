@@ -122,11 +122,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(&data)?;
         let mut args = std::env::args_os().skip(1);
         while let Some(argument) = args.next() {
-            if argument == "--apply-update" {
+            if argument == "--apply-update" || argument == "--apply-newer-copy" {
                 platform::apply_update(
                     &data,
                     &args.next().ok_or("Missing version")?.to_string_lossy(),
                     args,
+                    argument == "--apply-newer-copy",
                 )?;
                 return Ok(());
             }
@@ -137,7 +138,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let path = PathBuf::from(argument);
             launch_paths.push_back(std::path::absolute(&path)?);
         }
-        if platform::check_manual_update(&data)? {
+        if platform::check_manual_update(&data, launch_paths.iter().cloned().map(PathBuf::into_os_string))? {
             return Ok(());
         }
         let Some(instance_lock) = acquire_instance_lock(&data.join("instance.lock"), wait_for_lock)? else {

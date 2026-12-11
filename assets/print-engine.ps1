@@ -44,18 +44,19 @@ using System.Web.Script.Serialization;
 
 public class PrintMark { public int start,end; public string text,color,kind; public float[][] rects; }
 public class SourcePage { public bool lazy; public string image; public float width,height; public PrintMark[] marks; }
-public class PrintSource { public bool reflow; public string title; public float font_size; public SourcePage[] pages; }
+public class FlowNoteLayout { public int margin,column,gap; }
+public class PrintSource { public bool reflow; public string title; public float font_size; public SourcePage[] pages; public FlowNoteLayout flow_notes; }
 public class ReaderPrintSettings {
  public string printer,paper,range,output; public bool landscape,color,highlights,notes,first_note_left;
  public int copies,duplex; public float margin_mm;
 }
 public class LocatedMark { public PrintMark mark; public List<RectangleF> rects=new List<RectangleF>(); }
 public class LogicalPage : IDisposable {
- public int source_index; public int width,height; public RectangleF image_rect; public bool owns_file; public Bitmap bitmap; public string file; public List<LocatedMark> marks=new List<LocatedMark>();
+ public int source_index; public int width,height; public FlowNoteLayout flow_notes; public RectangleF image_rect; public bool owns_file; public Bitmap bitmap; public string file; public List<LocatedMark> marks=new List<LocatedMark>();
  public void Dispose(){if(bitmap!=null)bitmap.Dispose();if(owns_file&&file!=null&&File.Exists(file))File.Delete(file);}
  public LocatedMark Locate(PrintMark mark){var found=marks.Find(m=>Object.ReferenceEquals(m.mark,mark));if(found==null){found=new LocatedMark{mark=mark};marks.Add(found);}return found;}
 }
-public class NoteItem { public LocatedMark mark; public List<string> lines; public float Height; }
+public class NoteItem { public LocatedMark mark; public List<string> lines; public float Height,LineHeight; }
 public class Sheet { public LogicalPage page; public List<NoteItem> notes=new List<NoteItem>(); }
 public class SheetGeometry { public float paper_width,paper_height; }
 public sealed class NativePdf : IDisposable {
@@ -132,7 +133,7 @@ public sealed class NativePdf : IDisposable {
     var page=FPDFPage_New(output,i,original.width,original.height);
     if(page==IntPtr.Zero)throw new Exception("无法创建打印页");
     try{
-     var body=ReaderPrintEngine.FixedBody(sheet,firstNoteLeft,true);
+     var body=ReaderPrintEngine.BodyDestination(sheet,firstNoteLeft,true);
      float sx=original.width/sheet.page.width,sy=original.height/sheet.page.height;
      AddForm(output,page,document,sheet.page.source_index,new RectangleF(body.X*sx,original.height-body.Bottom*sy,body.Width*sx,body.Height*sy));
      if(highlights)foreach(var mark in sheet.page.marks)foreach(var rect in mark.rects){
@@ -185,29 +186,34 @@ public static class ReaderPrintEngine {
   for(int index=0;index<source.pages.Length;index++){
    var part=source.pages[index];
    if(!source.reflow){width=(int)Math.Round(part.width*150/72);height=(int)Math.Round(part.height*150/72);}
-   var page=new LogicalPage{file=part.image,source_index=index,width=width,height=height,
+   var page=new LogicalPage{file=part.image,source_index=index,width=width,height=height,flow_notes=source.flow_notes,
      image_rect=FitRect(part.width,part.height,new RectangleF(0,0,width,height))};
    foreach(var mark in part.marks){var located=page.Locate(mark);foreach(var rect in mark.rects){var d=page.image_rect;located.rects.Add(new RectangleF(d.X+rect[0]/part.width*d.Width,d.Y+rect[1]/part.height*d.Height,rect[2]/part.width*d.Width,rect[3]/part.height*d.Height));}}
    pages.Add(page);
   }return pages;
  }
  public static Color Highlight(string name){switch(name){case "green":return Color.FromArgb(80,70,210,100);case "blue":return Color.FromArgb(80,70,160,240);case "pink":return Color.FromArgb(80,240,100,170);default:return Color.FromArgb(90,255,220,50);}}
- public static RectangleF FixedBody(Sheet sheet,bool left,bool notes){
+ public static RectangleF BodyDestination(Sheet sheet,bool left,bool notes){
   int w=sheet.page.width,h=sheet.page.height,side=(int)(w*0.25)+24;
+  var flow=sheet.page.flow_notes;
+  if(flow!=null)return new RectangleF(notes&&left?flow.column+flow.gap:0,0,w,h);
   return FitRect(w,h,new RectangleF(notes&&left?side:0,0,w-(notes?side:0),h));
  }
  static List<Sheet> Plan(List<LogicalPage> pages,bool notes,int width,int height,Font noteFont,bool reflow){
   var sheets=new List<Sheet>();
   foreach(var page in pages){
    var sheet=new Sheet{page=page};float used=32;
-   if(!reflow){width=(int)(page.width*0.25);height=page.height;}
+   if(!reflow){
+    width=page.flow_notes==null?(int)(page.width*0.25):page.flow_notes.column;
+    height=page.height-(page.flow_notes==null?0:2*page.flow_notes.margin);
+   }
    if(notes)using(var measuring=new Bitmap(1,1))using(var g=Graphics.FromImage(measuring)){
     float lineHeight=noteFont.GetHeight(g)*1.3f;int maxLines=Math.Max(1,(int)((height-64)/lineHeight));
     foreach(var mark in page.marks.Where(m=>m.mark.kind=="note"&&!String.IsNullOrWhiteSpace(m.mark.text))){
      var lines=Wrap(g,mark.mark.text,noteFont,width-16);
      for(int i=0;i<lines.Count;i+=maxLines){var chunk=lines.Skip(i).Take(maxLines).ToList();float h=chunk.Count*lineHeight+20;
       if(used+h>height&&sheet.notes.Count>0){sheets.Add(sheet);sheet=new Sheet{page=page};used=32;}
-      sheet.notes.Add(new NoteItem{mark=mark,lines=chunk,Height=h});used+=h;
+      sheet.notes.Add(new NoteItem{mark=mark,lines=chunk,Height=h,LineHeight=lineHeight});used+=h;
      }
     }
    }
@@ -234,8 +240,8 @@ public static class ReaderPrintEngine {
       foreach(var note in sheet.notes){
        var anchor=note.mark.rects.FirstOrDefault();float anchorX=destination.X+(left?anchor.Left:anchor.Right)*sx,anchorY=destination.Y+(anchor.Top+anchor.Height/2)*sy;
        float y=Math.Min(Math.Max(cursor,anchorY),height-margin-remaining);
-       using(var pen=new Pen(Color.FromArgb(160,185,190,198),1.5f)){g.DrawLine(pen,anchorX,anchorY,left?noteX+column:noteX,y+10);}
-       float lineY=y;using(var format=Format())foreach(var line in note.lines){g.DrawString(line,noteFont,Brushes.Black,new PointF(noteX+6,lineY),format);lineY+=noteFont.GetHeight(g)*1.3f;}
+       using(var pen=new Pen(Color.FromArgb(211,214,219),1.5f)){g.DrawLine(pen,anchorX,anchorY,left?noteX+column:noteX,y+10);}
+       float lineY=y;using(var format=Format())foreach(var line in note.lines){g.DrawString(line,noteFont,Brushes.Black,new PointF(noteX+6,lineY),format);lineY+=note.LineHeight;}
        cursor=y+note.Height;remaining-=note.Height;
       }
      }
@@ -265,12 +271,13 @@ public static class ReaderPrintEngine {
     using(var bitmap=new Bitmap(width,height,PixelFormat.Format32bppArgb))using(var g=Graphics.FromImage(bitmap)){
      Quality(g);g.Clear(Color.White);
      var body=new RectangleF(margin+(settings.notes&&left?column+gap:0),margin,contentWidth-(settings.notes?column+gap:0),contentHeight);
-     var destination=source.reflow?body:FitRect(sheet.page.width,sheet.page.height,body);
+     var destination=source.reflow?body:BodyDestination(sheet,left,settings.notes);
      float sx=destination.Width/sheet.page.width,sy=destination.Height/sheet.page.height;
      var imageRect=sheet.page.image_rect;
      var imageDestination=new RectangleF(destination.X+imageRect.X*sx,destination.Y+imageRect.Y*sy,imageRect.Width*sx,imageRect.Height*sy);
      using(var content=Image.FromFile(sheet.page.file)){g.DrawImage(content,imageDestination);}
-     DrawAnnotations(g,settings,sheet,destination,left,width,height,margin,column,noteFont);
+     var flow=sheet.page.flow_notes;
+     DrawAnnotations(g,settings,sheet,destination,left,width,height,flow==null?margin:flow.margin,flow==null?column:flow.column,noteFont);
      if(source.reflow)using(var footer=new Font("Segoe UI",14,FontStyle.Regular,GraphicsUnit.Pixel)){string label=(i+1)+" / "+sheets.Count;g.DrawString(label,footer,Brushes.Gray,new PointF(width/2f-20,height-margin+4));}
      if(!settings.color){using(var gray=new Bitmap(width,height))using(var gg=Graphics.FromImage(gray))using(var attributes=new ImageAttributes()){
       var matrix=new ColorMatrix(new float[][]{new float[]{.299f,.299f,.299f,0,0},new float[]{.587f,.587f,.587f,0,0},new float[]{.114f,.114f,.114f,0,0},new float[]{0,0,0,1,0},new float[]{0,0,0,0,1}});attributes.SetColorMatrix(matrix);gg.DrawImage(bitmap,new Rectangle(0,0,width,height),0,0,width,height,GraphicsUnit.Pixel,attributes);gg.Flush();using(var copy=(Bitmap)gray.Clone()){g.Clear(Color.White);g.DrawImageUnscaled(copy,0,0);}
@@ -320,16 +327,18 @@ public static class ReaderPrintEngine {
      var sheet=sheets[pages[current]];
      int width=sheet.page.width,height=sheet.page.height,column=(int)(width*0.25);
      bool left=settings.first_note_left^(settings.duplex!=0&&current%2==1);
-     var destination=FixedBody(sheet,left,settings.notes);
+     var destination=BodyDestination(sheet,left,settings.notes);
      var original=sheet.page.image_rect;
      float sx=destination.Width/width,sy=destination.Height/height;
      var area=new RectangleF(destination.X+original.X*sx,destination.Y+original.Y*sy,original.Width*sx,original.Height*sy);
      if(!compose)pdf.Draw(args.Graphics,sheet.page.source_index,area,width,height,args.PageBounds.Width,args.PageBounds.Height);
      args.Graphics.TranslateTransform(-args.PageSettings.HardMarginX,-args.PageSettings.HardMarginY);
-     args.Graphics.ScaleTransform(args.PageBounds.Width/(float)width,args.PageBounds.Height/(float)height);
+     args.Graphics.ScaleTransform(100f/150,100f/150);
+     args.Graphics.TextRenderingHint=System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
      bool highlights=settings.highlights;
      if(compose)settings.highlights=false;
-     try{DrawAnnotations(args.Graphics,settings,sheet,destination,left,width,height,0,column,noteFont);}
+     var flow=sheet.page.flow_notes;
+     try{DrawAnnotations(args.Graphics,settings,sheet,destination,left,width,height,flow==null?0:flow.margin,flow==null?column:flow.column,noteFont);}
      finally{settings.highlights=highlights;}
     }else using(var image=Image.FromFile(Path.Combine(directory,names[pages[current]]))){
      args.Graphics.TranslateTransform(-args.PageSettings.HardMarginX,-args.PageSettings.HardMarginY);

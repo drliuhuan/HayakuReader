@@ -79,10 +79,31 @@ fn copy_binary(source: &Path, target: &Path) -> io::Result<()> {
     let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    io::copy(&mut fs::File::open(source)?, &mut temp)?;
+    let mut source = fs::File::open(source)?;
+    let modified = source.metadata()?.modified()?;
+    io::copy(&mut source, &mut temp)?;
+    temp.as_file().set_times(fs::FileTimes::new().set_modified(modified))?;
     temp.as_file().sync_all()?;
     temp.persist(target)?;
     Ok(())
+}
+
+fn is_newer_copy(source: &Path, target: &Path) -> io::Result<bool> {
+    Ok(fs::metadata(source)?.modified()? > fs::metadata(target)?.modified()?)
+}
+
+fn installed_command(
+    target: &Path,
+    paths: impl IntoIterator<Item = std::ffi::OsString>,
+    relaunch: bool,
+) -> io::Result<Command> {
+    let mut command = Command::new(target);
+    command.current_dir(target.parent().ok_or(io::ErrorKind::InvalidInput)?);
+    if relaunch {
+        command.arg("--relaunch");
+    }
+    command.args(paths);
+    Ok(command)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,7 +221,10 @@ pub fn cleanup_updates(data: &Path) {
     }
 }
 
-pub fn check_manual_update(data: &Path) -> io::Result<bool> {
+pub fn check_manual_update(
+    data: &Path,
+    paths: impl IntoIterator<Item = std::ffi::OsString>,
+) -> io::Result<bool> {
     if installed() {
         return Ok(false);
     }
@@ -208,19 +232,19 @@ pub fn check_manual_update(data: &Path) -> io::Result<bool> {
     if !target.is_file() {
         return Ok(false);
     }
+    let source = std::env::current_exe()?;
+    let newer_copy = is_newer_copy(&source, &target)?;
     let force_alpha = is_alpha_version(VERSION);
-    let previous: String = if force_alpha {
-        read_json(&data.join("installed-version.json")).unwrap_or_default()
+    let previous: String = if newer_copy || force_alpha {
+        String::new()
     } else {
         read_json(&data.join("installed-version.json"))?
     };
-    if !should_trigger_manual_update(VERSION, &previous) {
-        Command::new(target)
-            .args(std::env::args_os().skip(1))
-            .spawn()?;
+    if !newer_copy && !should_trigger_manual_update(VERSION, &previous) {
+        installed_command(&target, paths, false)?.spawn()?;
         return Ok(true);
     }
-    let accepted = force_alpha
+    let accepted = newer_copy || force_alpha
         || rfd::MessageDialog::new()
             .set_title("HayakuReader")
             .set_description(format!(
@@ -231,21 +255,12 @@ pub fn check_manual_update(data: &Path) -> io::Result<bool> {
             == rfd::MessageDialogResult::Yes;
     if accepted {
         let staging = data.join(format!("update-{}.exe", Uuid::new_v4()));
-        copy_binary(&std::env::current_exe()?, &staging)?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(data.join("instance.lock"))?;
-        if matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-            fs::write(data.join("request-restart"), [])?;
+        copy_binary(&source, &staging)?;
+        let mode = if newer_copy { "--apply-newer-copy" } else { "--apply-update" };
+        if let Err(error) = Command::new(&staging).args([mode, VERSION]).args(paths).spawn() {
+            let _ = fs::remove_file(staging);
+            return Err(error);
         }
-        drop(lock);
-        Command::new(staging)
-            .args(["--apply-update", VERSION])
-            .args(std::env::args_os().skip(1))
-            .spawn()?;
     }
     Ok(true)
 }
@@ -992,6 +1007,7 @@ pub fn apply_update(
     data: &Path,
     version: &str,
     paths: impl IntoIterator<Item = std::ffi::OsString>,
+    newer_copy_only: bool,
 ) -> io::Result<()> {
     let source = std::env::current_exe()?;
     if source
@@ -1015,17 +1031,24 @@ pub fn apply_update(
         .create(true)
         .truncate(false)
         .open(data.join("instance.lock"))?;
+    let restart_request = data.join("request-restart");
+    let mut requested_restart = false;
     'replace: loop {
         for _ in 0..20 {
             match lock.try_lock() {
-                Ok(()) => match copy_binary(&source, &target) {
-                    Ok(()) => break 'replace,
+                Ok(()) => match replace_update(&source, &target, newer_copy_only) {
+                    Ok(_) => break 'replace,
                     Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
                         lock.unlock()?
                     }
                     Err(error) => return Err(error),
                 },
-                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !requested_restart {
+                        fs::write(&restart_request, [])?;
+                        requested_restart = true;
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -1040,9 +1063,28 @@ pub fn apply_update(
             return Ok(());
         }
     }
+    match fs::remove_file(restart_request) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut launch = installed_command(&target, paths, true)?;
     drop(lock);
-    Command::new(target).args(paths).spawn()?;
+    launch.spawn()?;
     Ok(())
+}
+
+fn replace_update(source: &Path, target: &Path, newer_copy_only: bool) -> io::Result<bool> {
+    if newer_copy_only {
+        match is_newer_copy(source, target) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    copy_binary(source, target)?;
+    Ok(true)
 }
 
 pub fn report_replace_failure(error: &dyn std::error::Error) {
@@ -1298,6 +1340,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn newer_local_copy_preserves_timestamp_and_cannot_overwrite_a_later_update() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let candidate = dir.path().join("candidate.exe");
+        let target = dir.path().join("installed.exe");
+        let staging = dir.path().join("update-test.exe");
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_copy = |path: &Path, bytes: &[u8], seconds: u64| -> io::Result<()> {
+            let mut file = fs::File::create(path)?;
+            io::Write::write_all(&mut file, bytes)?;
+            file.set_times(fs::FileTimes::new().set_modified(base + std::time::Duration::from_secs(seconds)))
+        };
+        write_copy(&target, b"installed", 0)?;
+        write_copy(&candidate, b"new build", 10)?;
+        assert!(is_newer_copy(&candidate, &target)?);
+        copy_binary(&candidate, &staging)?;
+        assert!(replace_update(&staging, &target, true)?);
+        assert_eq!(fs::read(&target)?, b"new build");
+        assert_eq!(fs::metadata(&target)?.modified()?, fs::metadata(&candidate)?.modified()?);
+        assert!(!replace_update(&staging, &target, true)?);
+        write_copy(&target, b"updated by another process", 20)?;
+        assert!(!replace_update(&staging, &target, true)?);
+        assert_eq!(fs::read(&target)?, b"updated by another process");
+        Ok(())
     }
 
     #[test]

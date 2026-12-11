@@ -76,8 +76,27 @@ struct SourcePage {
     marks: Vec<Mark>,
 }
 #[derive(Serialize)]
+pub(super) struct FlowNoteLayout {
+    margin: u32,
+    column: u32,
+    gap: u32,
+}
+
+impl FlowNoteLayout {
+    fn for_settings(settings: &PrintSettings) -> Self {
+        let (content_width, _, _, _) = page_dimensions(settings);
+        Self {
+            margin: (settings.margin_mm / 25.4 * 150.0) as u32,
+            column: content_width / 4,
+            gap: 24,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Source {
     reflow: bool,
+    flow_notes: Option<FlowNoteLayout>,
     title: String,
     font_size: f32,
     pages: Vec<SourcePage>,
@@ -472,6 +491,10 @@ fn build_layout(
     };
     let source = Source {
         reflow,
+        flow_notes: (settings.notes
+            && matches!(prepared.input, Input::Flow(..))
+            && matches!(input, Input::Pdf(_)))
+            .then(|| FlowNoteLayout::for_settings(settings)),
         title: prepared.title.clone(),
         font_size: prepared.font_size,
         pages,
@@ -1703,6 +1726,70 @@ mod tests {
             frame.drop_without_applying_deltas();
         }
     }
+    #[test]
+    #[ignore = "requires Microsoft Edge and Microsoft Print to PDF"]
+    fn flow_print_with_notes_reflows_at_full_size_and_separates_note_lines() {
+        let markdown = (0..100)
+            .map(|index| format!("Paragraph{index:03} has enough words to wrap when the notes column reduces the body width. It should fill the page vertically.\n\n"))
+            .collect::<String>();
+        let document = crate::flow::parse_markdown_document(&markdown, None);
+        let annotations = ["Alpha note content", "Beta note content"]
+            .into_iter()
+            .map(|text| Annotation {
+                kind: "note".into(),
+                text: text.into(),
+                parts: vec![crate::storage::Anchor {
+                    quote: "Paragraph000".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let prepared = prepare(Input::Flow(Arc::new(document), false), "Notes".into(), annotations, 18.0).unwrap();
+        let directory = prepared.dir.path().join("reflow-notes");
+        let printed = directory.join("printed.pdf");
+        let settings = PrintSettings {
+            notes: true,
+            printer: "Microsoft Print to PDF".into(),
+            range: "1".into(),
+            output: printed.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let preview = create_vector_preview(prepared.clone(), settings.clone(), directory.clone()).unwrap();
+        assert!(preview.pages.len() > 1);
+        let layout: Vec<serde_json::Value> = crate::storage::read_json(&directory.join("layout.json")).unwrap();
+        assert_eq!(layout[0]["notes"], 2, "{}", layout[0]);
+        let source = crate::pdf::PdfDoc::open(&directory.join("vector-source.pdf")).unwrap();
+        let source_runs = source.page_text_runs(0);
+        let source_first = source_runs.iter().find(|line| line.text.contains("000 has enough"))
+            .unwrap_or_else(|| panic!("source text: {:?}", source_runs.iter().take(5).collect::<Vec<_>>()));
+        let [paper_width, paper_height] = source.page_sizes()[0];
+        let flow = FlowNoteLayout::for_settings(&settings);
+        let note_left = paper_width - (flow.margin + flow.column) as f32 * 72.0 / 150.0;
+        let body_right = note_left - flow.gap as f32 * 72.0 / 150.0;
+        assert!(source_runs.iter().any(|line| line.rect_pt[1] > paper_height * 0.8));
+        assert!(source_runs.iter().all(|line| line.rect_pt[0] + line.rect_pt[2] < body_right + 1.0));
+
+        let settings_file = directory.join("driver-settings.json");
+        crate::storage::write_json(&settings_file, &settings).unwrap();
+        let _printer = VIRTUAL_PRINTER.lock().unwrap();
+        run_engine(&prepared, "print-pdf", &settings_file, &directory).unwrap();
+        wait_for_pdf_pages(&printed, 1);
+        let pdf = crate::pdf::PdfDoc::open(&printed).unwrap();
+        let runs = pdf.page_text_runs(0);
+        let body_first = runs.iter().find(|line| line.text.contains("000 has enough")).unwrap();
+        for (actual, expected) in body_first.rect_pt.into_iter().zip(source_first.rect_pt) {
+            assert!((actual - expected).abs() < 1.0);
+        }
+        let notes: Vec<_> = runs.iter().filter(|line| line.rect_pt[0] > note_left - 1.0).collect();
+        let alpha = notes.iter().find(|line| line.text.contains("Alpha"))
+            .unwrap_or_else(|| panic!("right-hand notes: {notes:?}; expected x={note_left}; note fragments: {:?}", runs.iter().filter(|line| line.text.contains("Alpha") || line.text.contains("Beta") || line.text.contains("笔记")).collect::<Vec<_>>()));
+        let beta = notes.iter().find(|line| line.text.contains("Beta"))
+            .unwrap_or_else(|| panic!("right-hand notes: {notes:?}"));
+        assert!(alpha.rect_pt[1] + alpha.rect_pt[3] < beta.rect_pt[1]);
+        assert!(pdf.render_rgba(0, 1.0).unwrap().image_rects_px.is_empty());
+    }
+
     #[test]
     fn long_notes_continue_without_dropping_text_and_virtual_pdf_prints() {
         let document = crate::flow::parse_markdown_document("目标句子和正文。", None);
