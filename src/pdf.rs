@@ -170,30 +170,37 @@ fn download_pdfium_dll() -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-fn pdfium_instance() -> Result<&'static Pdfium, String> {
-    static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
-    let res = PDFIUM.get_or_init(|| {
+pub(crate) fn library_path() -> Result<&'static Path, String> {
+    static PATH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    PATH.get_or_init(|| {
         let exe_local = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.join(Pdfium::pdfium_platform_library_name())))
             .filter(|p| p.is_file());
-        let lib_path = if let Some(found) = exe_local {
-            found
+        if let Some(found) = exe_local {
+            Ok(found)
         } else {
             #[cfg(embedded_pdfium)]
             {
-                ensure_embedded_pdfium_dll()?
+                ensure_embedded_pdfium_dll()
             }
             #[cfg(not(embedded_pdfium))]
             {
                 if let Some(found) = find_cached_pdfium_dll() {
-                    found
+                    Ok(found)
                 } else {
-                    download_pdfium_dll()?
+                    download_pdfium_dll()
                 }
             }
-        };
-        let bindings = Pdfium::bind_to_library(&lib_path)
+        }
+    }).as_deref().map_err(Clone::clone)
+}
+
+fn pdfium_instance() -> Result<&'static Pdfium, String> {
+    static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
+    let res = PDFIUM.get_or_init(|| {
+        let lib_path = library_path()?;
+        let bindings = Pdfium::bind_to_library(lib_path)
             .or_else(|_| Pdfium::bind_to_system_library())
             .map_err(|e| {
                 format!(
@@ -285,6 +292,55 @@ impl PdfDoc {
 
     pub fn page_count(&self) -> usize {
         self.page_sizes.len()
+    }
+
+    pub fn save_print_pages(
+        &self,
+        pages: &[(usize, &[crate::printing::Mark])],
+        output: &Path,
+    ) -> Result<(), String> {
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        let mut document = pdfium_instance()?
+            .create_new_pdf()
+            .map_err(|error| error.to_string())?;
+        for (index, &(page, marks)) in pages.iter().enumerate() {
+            document
+                .pages_mut()
+                .copy_page_from_document(&self.doc, page as _, index as _)
+                .map_err(|error| error.to_string())?;
+            if !marks.is_empty() {
+                let mut destination = document.pages().get(index as _).map_err(|error| error.to_string())?;
+                let h = self.page_sizes[page][1];
+                for mark in marks {
+                    let color = match mark.color.as_str() {
+                        "green" => PdfColor::new(70, 210, 100, 80),
+                        "blue" => PdfColor::new(70, 160, 240, 80),
+                        "pink" => PdfColor::new(240, 100, 170, 80),
+                        _ => PdfColor::new(255, 220, 50, 90),
+                    };
+                    for [x, y, width, height] in mark.rects.iter().copied() {
+                        let rect = PdfRect::new(
+                            PdfPoints::new(h - y - height),
+                            PdfPoints::new(x),
+                            PdfPoints::new(h - y),
+                            PdfPoints::new(x + width),
+                        );
+                        destination.objects_mut().create_path_object_rect(rect, None, None, Some(color))
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+            }
+        }
+        document
+            .save_to_writer(file.as_file_mut())
+            .map_err(|error| error.to_string())?;
+        file.persist(output)
+            .map_err(|error| format!("无法保存打印 PDF：{error}"))?;
+        Ok(())
     }
 
     pub fn page_sizes(&self) -> &[[f32; 2]] {

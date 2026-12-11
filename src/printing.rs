@@ -1,4 +1,5 @@
 pub(crate) mod rich;
+mod vector;
 
 // CSS print sizes use 96 px/in and 72 pt/in: 14 px = 10.5 pt.
 const DEFAULT_FLOW_PRINT_FONT_PX: f32 = 14.0;
@@ -62,9 +63,9 @@ pub(crate) struct Mark {
     start: usize,
     end: usize,
     text: String,
-    color: String,
+    pub(crate) color: String,
     kind: String,
-    rects: Vec<[f32; 4]>,
+    pub(crate) rects: Vec<[f32; 4]>,
 }
 #[derive(Clone, Serialize)]
 struct SourcePage {
@@ -136,8 +137,18 @@ fn run_engine_range(
     } else {
         prepared.dir.path().join("source.json")
     };
-    let result = Command::new("powershell.exe")
-        .creation_flags(0x08000000)
+    let mut command = Command::new("powershell.exe");
+    if mode == "print-pdf" {
+        let converted = output.join("vector-source.pdf");
+        let path = match &prepared.input {
+            Input::Pdf(path) => path,
+            _ => &converted,
+        };
+        command
+            .env("HAYAKU_PRINT_PDF", crate::storage::dunce_path(path).map_err(|error| error.to_string())?)
+            .env("HAYAKU_PRINT_PDFIUM", crate::pdf::library_path()?);
+    }
+    let result = command.creation_flags(0x08000000)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -326,9 +337,15 @@ fn build_layout(
     settings: &PrintSettings,
     output: &Path,
 ) -> Result<Arc<PrintLayout>, String> {
+    let converted = output.join("vector-source.pdf");
+    let vector_input = Input::Pdf(converted);
+    let input = match &vector_input {
+        Input::Pdf(path) if path.is_file() => &vector_input,
+        _ => &prepared.input,
+    };
     let (_, _, width, height) = page_dimensions(settings);
     let mut pages = Vec::new();
-    let reflow = matches!(prepared.input, Input::Flow(..));
+    let reflow = matches!(input, Input::Flow(..));
     let source_page = |index: usize, width: f32, height: f32, marks: Vec<Mark>| SourcePage {
         image: output
             .join(format!("source-{index:05}.png"))
@@ -339,7 +356,7 @@ fn build_layout(
         height,
         marks,
     };
-    let kind = match &prepared.input {
+    let kind = match input {
         Input::Flow(document, code) => {
             let marks = document
                 .chapters
@@ -373,22 +390,42 @@ fn build_layout(
         }
         Input::Pdf(path) => {
             let pdf = crate::pdf::PdfDoc::open(path)?;
+            let text_runs = if prepared.annotations.is_empty() {
+                Vec::new()
+            } else {
+                (0..pdf.page_count())
+                    .map(|index| {
+                        pdf.page_text_runs(index)
+                            .into_iter()
+                            .map(|run| (run.text, run.rect_pt))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let texts: Vec<String> = text_runs
+                .iter()
+                .map(|runs| runs.iter().map(|(text, _)| text.as_str()).collect())
+                .collect();
+            let is_code = matches!(prepared.input, Input::Flow(_, true));
+            let mut annotations = prepared.annotations.clone();
+            if !matches!(prepared.input, Input::Pdf(_)) {
+                for part in annotations.iter_mut().flat_map(|annotation| &mut annotation.parts) {
+                    if texts.get(part.index).is_none_or(|text| !text.contains(&part.quote))
+                        && let Some((index, _)) = texts.iter().enumerate()
+                            .filter(|(_, text)| text.contains(&part.quote))
+                            .min_by_key(|(index, _)| index.abs_diff(part.index))
+                    {
+                        part.index = index;
+                    }
+                }
+            }
             for (index, &[width, height]) in pdf.page_sizes().iter().enumerate() {
-                let marks = if prepared.annotations.is_empty() {
+                let marks = if text_runs.is_empty() {
                     Vec::new()
                 } else {
-                    let runs = pdf
-                        .page_text_runs(index)
-                        .into_iter()
-                        .map(|run| (run.text, run.rect_pt))
-                        .collect::<Vec<_>>();
-                    let text = runs
-                        .iter()
-                        .map(|(text, _)| text.as_str())
-                        .collect::<String>();
                     fixed_page_marks(
-                        &runs,
-                        &marks_for(&text, index, &prepared.annotations, false),
+                        &text_runs[index],
+                        &marks_for(&texts[index], index, &annotations, is_code),
                         0,
                     )
                 };
@@ -551,6 +588,26 @@ fn create_preview(
     Ok(preview)
 }
 
+fn create_vector_preview(
+    prepared: Arc<Prepared>,
+    settings: PrintSettings,
+    output: PathBuf,
+) -> Result<Preview, String> {
+    fs::create_dir_all(&output).map_err(|error| error.to_string())?;
+    let converted = output.join("vector-source.pdf");
+    match &prepared.input {
+        Input::Pdf(_) => {}
+        Input::Word(path) => vector::render_word(&prepared, path, &converted)?,
+        Input::Flow(document, code) => {
+            vector::render_flow(document, *code, &settings, prepared.font_size, &output, &converted)?;
+        }
+    }
+    if !matches!(prepared.input, Input::Pdf(_)) && !converted.is_file() {
+        return Err("未生成矢量打印页".into());
+    }
+    create_preview(prepared, settings, output)
+}
+
 pub fn selected_pages(range: &str, total: usize) -> Result<Vec<usize>, String> {
     if range.trim().is_empty() {
         return Ok((0..total).collect());
@@ -578,6 +635,32 @@ pub fn selected_pages(range: &str, total: usize) -> Result<Vec<usize>, String> {
         }
     }
     Ok(pages)
+}
+
+fn export_vector_pdf(
+    layout: &PrintLayout,
+    settings: &PrintSettings,
+    sources: &[usize],
+    pages: &[usize],
+) -> Result<bool, String> {
+    let LayoutKind::Pdf(path) = &layout.kind else {
+        return Ok(false);
+    };
+    if settings.output.is_empty()
+        || !settings.color
+        || settings.copies != 1
+        || settings.duplex != 0
+        || settings.notes
+    {
+        return Ok(false);
+    }
+    let selected: Vec<_> = pages.iter().map(|&index| {
+        let index = sources[index];
+        let marks = if settings.highlights { layout.source.pages[index].marks.as_slice() } else { &[] };
+        (index, marks)
+    }).collect();
+    crate::pdf::PdfDoc::open(path)?.save_print_pages(&selected, Path::new(&settings.output))?;
+    Ok(true)
 }
 
 pub struct PrintDialog {
@@ -661,7 +744,7 @@ impl PrintDialog {
                     .dir
                     .path()
                     .join(format!("preview-{}", uuid::Uuid::new_v4()));
-                let result = create_preview(prepared, settings, output);
+                let result = create_vector_preview(prepared, settings, output);
                 let _ = tx.send(result);
             });
         }
@@ -1004,32 +1087,18 @@ impl PrintDialog {
                                 crate::storage::write_json(&path, &settings)
                                     .map_err(|error| error.to_string())?;
                                 let layout = preview.layout.as_ref().ok_or("缺少打印布局")?;
+                                let pages = selected_pages(&settings.range, preview.pages.len())?;
+                                if export_vector_pdf(layout, &settings, &preview.sheet_sources, &pages)? {
+                                    return Ok(());
+                                }
                                 let _guard = layout
                                     .render_lock
                                     .lock()
                                     .map_err(|error| error.to_string())?;
-                                let pages = selected_pages(&settings.range, preview.pages.len())?;
-                                let mut missing = pages
-                                    .into_iter()
-                                    .filter(|&index| !preview.pages[index].exists())
-                                    .collect::<Vec<_>>();
-                                missing.sort_unstable();
-                                let mut first = 0;
-                                while first < missing.len() {
-                                    let mut last = first + 1;
-                                    while last < missing.len()
-                                        && missing[last] == missing[last - 1] + 1
-                                    {
-                                        last += 1;
-                                    }
-                                    render_preview_range_unlocked(
-                                        &preview,
-                                        missing[first],
-                                        missing[last - 1] + 1,
-                                    )?;
-                                    first = last;
+                                if !matches!(layout.kind, LayoutKind::Pdf(_)) {
+                                    return Err("缺少矢量打印页".into());
                                 }
-                                run_engine(&prepared, "print", &path, &directory)
+                                run_engine(&prepared, "print-pdf", &path, &directory)
                             })();
                             let _ = tx.send(result);
                         });
@@ -1044,6 +1113,7 @@ impl PrintDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static VIRTUAL_PRINTER: Mutex<()> = Mutex::new(());
     fn wait_for_pdf_pages(path: &Path, expected: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -1279,7 +1349,18 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let pdf = fixture.path().join("eight-pages.pdf");
         pdf_fixture(&pdf, 8);
-        let prepared = prepare(Input::Pdf(pdf), "PDF".into(), Vec::new(), 19.0).unwrap();
+        let annotation = Annotation {
+            kind: "note".into(),
+            color: "green".into(),
+            text: "Print note for page eight".into(),
+            parts: vec![crate::storage::Anchor {
+                index: 7,
+                quote: "Preview page 8".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let prepared = prepare(Input::Pdf(pdf), "PDF".into(), vec![annotation], 19.0).unwrap();
         assert_eq!(png_count(prepared.dir.path(), "source-"), 0);
         let output = prepared.dir.path().join("pdf-notes");
         let settings = PrintSettings {
@@ -1303,11 +1384,25 @@ mod tests {
         assert_eq!(metadata[0]["body_width"], 1240);
         assert_eq!(metadata[1]["body_width"], 1754);
         assert_eq!(metadata[1]["content_y"], 0);
+        let vector_output = output.join("vector-pages.pdf");
+        let vector_settings = PrintSettings {
+            notes: false,
+            output: vector_output.to_string_lossy().into_owned(),
+            ..settings.clone()
+        };
+        assert!(export_vector_pdf(layout, &vector_settings, &preview.sheet_sources, &[7, 5]).unwrap());
+        let vector_pdf = crate::pdf::PdfDoc::open(&vector_output).unwrap();
+        assert_eq!(vector_pdf.page_sizes(), &[[842.0, 595.0], [842.0, 595.0]]);
+        for (index, number) in [8, 6].into_iter().enumerate() {
+            let text: String = vector_pdf.page_text_runs(index).into_iter().map(|run| run.text).collect();
+            assert!(text.contains(&format!("Preview page {number}")));
+        }
         if prepared
             .printers
             .iter()
             .any(|printer| printer == "Microsoft Print to PDF")
         {
+            let _printer = VIRTUAL_PRINTER.lock().unwrap();
             let printed = output.join("unpreviewed-pages.pdf");
             let print_settings = PrintSettings {
                 printer: "Microsoft Print to PDF".into(),
@@ -1317,10 +1412,14 @@ mod tests {
             };
             let settings_file = output.join("print-settings.json");
             crate::storage::write_json(&settings_file, &print_settings).unwrap();
-            render_preview_range(&preview, 5, 8).unwrap();
-            run_engine(&prepared, "print", &settings_file, &output).unwrap();
+            run_engine(&prepared, "print-pdf", &settings_file, &output).unwrap();
             wait_for_pdf_pages(&printed, 3);
+            assert_eq!(png_count(&output, "source-"), 5);
             let result = crate::pdf::PdfDoc::open(&printed).unwrap();
+            let note: String = result.page_text_runs(2).into_iter().map(|run| run.text).collect();
+            assert!(note.contains("Print note for"), "{note:?}");
+            assert!(note.contains("Preview page 8"), "{note:?}");
+            assert!(result.render_rgba(0, 1.0).unwrap().image_rects_px.is_empty());
             for ([width, height], (expected_width, expected_height)) in result
                 .page_sizes()
                 .iter()
@@ -1333,28 +1432,9 @@ mod tests {
     }
     #[test]
     fn word_preserves_document_geometry_and_margins_with_notes() {
-        use std::io::Write;
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join("reflow.docx");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
-        let options = zip::write::SimpleFileOptions::default();
-        for (name, contents) in [
-            (
-                "[Content_Types].xml",
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
-            ),
-            (
-                "_rels/.rels",
-                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
-            ),
-        ] {
-            zip.start_file(name, options).unwrap();
-            zip.write_all(contents.as_bytes()).unwrap();
-        }
-        let paragraphs=(0..100).map(|index|format!("<w:p><w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr><w:t>Paragraph {index:03}: Word text is rewrapped at its original font size when a notes column is enabled. Additional text verifies that the narrower column creates more lines without scaling the type. The next sentence keeps pagination measurable at different page margins.</w:t></w:r></w:p>")).collect::<String>();
-        zip.start_file("word/document.xml", options).unwrap();
-        write!(zip,"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{paragraphs}<w:sectPr><w:pgSz w:w=\"15840\" w:h=\"12240\" w:orient=\"landscape\"/><w:pgMar w:left=\"1440\" w:right=\"720\" w:top=\"1080\" w:bottom=\"1440\"/></w:sectPr></w:body></w:document>").unwrap();
-        zip.finish().unwrap();
+        word_fixture(&path, false);
         let prepared = prepare(Input::Word(path.clone()), "Word".into(), Vec::new(), 19.0).unwrap();
         let wide_dir = prepared.dir.path().join("word-wide");
         fs::create_dir(&wide_dir).unwrap();
@@ -1383,6 +1463,100 @@ mod tests {
         assert!((first_run.top - 54.0).abs() < 3.0, "top: {}", first_run.top);
         assert_eq!(png_count(&wide_dir, "source-"), 0);
         assert_eq!(png_count(&narrow_dir, "source-"), 0);
+    }
+
+    fn word_fixture(path: &Path, vector_shape: bool) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, contents) in [
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        let paragraphs=(0..100).map(|index|format!("<w:p><w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr><w:t>Paragraph {index:03}: Word text is rewrapped at its original font size when a notes column is enabled. Additional text verifies that the narrower column creates more lines without scaling the type. The next sentence keeps pagination measurable at different page margins.</w:t></w:r></w:p>")).collect::<String>();
+        let shape = if vector_shape { r##"<w:p><w:r><w:pict><v:rect xmlns:v="urn:schemas-microsoft-com:vml" id="TestBox" style="width:120pt;height:40pt" fillcolor="#ff0000" stroked="f"/></w:pict></w:r></w:p>"## } else { "" };
+        zip.start_file("word/document.xml", options).unwrap();
+        write!(zip,"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{shape}{paragraphs}<w:sectPr><w:pgSz w:w=\"15840\" w:h=\"12240\" w:orient=\"landscape\"/><w:pgMar w:left=\"1440\" w:right=\"720\" w:top=\"1080\" w:bottom=\"1440\"/></w:sectPr></w:body></w:document>").unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires locally installed Microsoft Word, Edge, and an optional printer driver"]
+    fn vector_print_word_markdown_and_epub() {
+        use std::io::Write;
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path();
+        let word = path.join("sample.docx");
+        word_fixture(&word, true);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="50" viewBox="0 0 120 50"><path fill="red" d="M0 0h120v50H0z"/></svg>"#;
+        fs::write(path.join("shape.svg"), svg).unwrap();
+        let markdown = path.join("sample.md");
+        fs::write(&markdown, "# Markdown vector print\n\n![shape](shape.svg)\n").unwrap();
+        let epub = path.join("sample.epub");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&epub).unwrap());
+        for (name, contents) in [
+            ("META-INF/container.xml", r#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#),
+            ("package.opf", r#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/><item id="shape" href="shape.svg" media-type="image/svg+xml"/></manifest><spine><itemref idref="chapter"/></spine></package>"#),
+            ("chapter.xhtml", r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>EPUB vector print</p><img src="shape.svg" alt="shape"/></body></html>"#),
+            ("shape.svg", svg),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        for (input, text) in [
+            (Input::Word(word), "Paragraph 000"),
+            (Input::Flow(Arc::new(crate::flow::open_markdown(&markdown).unwrap()), false), "Markdown vector print"),
+            (Input::Flow(Arc::new(crate::flow::open_epub(&epub).unwrap()), false), "EPUB vector print"),
+        ] {
+            let word = matches!(input, Input::Word(_));
+            let prepared = prepare(input, text.into(), Vec::new(), 18.0).unwrap();
+            let directory = prepared.dir.path().join("vector-preview");
+            let output = directory.join("vector-output.pdf");
+            let settings = PrintSettings {
+                printer: "Microsoft Print to PDF".into(),
+                range: "1".into(),
+                output: output.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let preview = create_vector_preview(prepared.clone(), settings.clone(), directory.clone()).unwrap();
+            let layout = preview.layout.as_ref().unwrap();
+            assert!(export_vector_pdf(layout, &settings, &preview.sheet_sources, &[0]).unwrap());
+            let pdf = crate::pdf::PdfDoc::open(&output).unwrap();
+            let printed: String = pdf.page_text_runs(0).into_iter().map(|run| run.text).collect();
+            assert!(printed.contains(text), "{printed:?}");
+            let page = pdf.render_rgba(0, 1.0).unwrap();
+            assert!(page.image_rects_px.is_empty(), "{text} contains a bitmap");
+            if word {
+                assert_eq!(pdf.page_sizes()[0], [792.0, 612.0]);
+            }
+            assert!(
+                page.rgba.as_chunks::<4>().0.iter()
+                    .any(|pixel| pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40),
+                "missing vector image in {text}"
+            );
+            if let Some(printer) = std::env::var_os("HAYAKU_TEST_PRINTER") {
+                let prn = directory.join("driver.prn");
+                let settings_path = directory.join("driver-settings.json");
+                let settings = PrintSettings {
+                    printer: printer.to_string_lossy().into_owned(),
+                    output: prn.to_string_lossy().into_owned(),
+                    ..settings
+                };
+                crate::storage::write_json(&settings_path, &settings).unwrap();
+                run_engine(&prepared, "print-pdf", &settings_path, &directory).unwrap();
+                assert!(fs::metadata(prn).unwrap().len() > 0, "printer driver produced no data for {text}");
+            }
+        }
     }
 
     #[test]
@@ -1579,6 +1753,7 @@ mod tests {
             .iter()
             .any(|printer| printer == "Microsoft Print to PDF")
         {
+            let _printer = VIRTUAL_PRINTER.lock().unwrap();
             settings.printer = "Microsoft Print to PDF".into();
             settings.duplex = 0;
             let pdf = output.join("virtual-printer-output.pdf");

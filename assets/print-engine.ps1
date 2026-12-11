@@ -1,6 +1,33 @@
 param([string]$Mode, [string]$Job, [string]$Settings, [string]$OutputDirectory, [int]$PageStart = 0, [int]$PageCount = 5)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+if ($Mode -eq 'word-pdf') {
+    $word = New-Object -ComObject Word.Application
+    $document = $null
+    $security = $word.AutomationSecurity
+    $updateLinks = $word.Options.UpdateLinksAtOpen
+    $inputPath = $env:HAYAKU_PRINT_WORD
+    $missing = [Type]::Missing
+    $noSave = 0
+    try {
+        $word.AutomationSecurity = 3
+        $word.Options.UpdateLinksAtOpen = $false
+        $word.DisplayAlerts = 0
+        $documents = $word.Documents
+        $openArguments = @($inputPath, $false, $true, $false, $missing, $missing, $false, $missing, $missing, $missing, $missing, $false, $false, $missing, $true)
+        $document = $documents.GetType().InvokeMember('Open', [Reflection.BindingFlags]::InvokeMethod, $null, $documents, $openArguments)
+        $document.ExportAsFixedFormat($env:HAYAKU_PRINT_WORD_OUTPUT, 17, $false, 0, 0, 1, 1, 0, $false, $true, 1, $true, $false, $false)
+    } finally {
+        try {
+            if ($document) { $document.Close([ref]$noSave) }
+        } finally {
+            $word.AutomationSecurity = $security
+            $word.Options.UpdateLinksAtOpen = $updateLinks
+            $word.Quit([ref]$noSave)
+        }
+    }
+    exit
+}
 Add-Type -AssemblyName System.Drawing, System.Web.Extensions
 $engine = @'
 using System;
@@ -12,6 +39,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Printing;
+using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
 
 public class PrintMark { public int start,end; public string text,color,kind; public float[][] rects; }
@@ -30,6 +58,105 @@ public class LogicalPage : IDisposable {
 public class NoteItem { public LocatedMark mark; public List<string> lines; public float Height; }
 public class Sheet { public LogicalPage page; public List<NoteItem> notes=new List<NoteItem>(); }
 public class SheetGeometry { public float paper_width,paper_height; }
+public sealed class NativePdf : IDisposable {
+ const string Library="pdfium.dll";
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr LoadLibrary(string path);
+ [DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr dc,int index);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDF_InitLibrary();
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDF_DestroyLibrary();
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr FPDF_LoadDocument(byte[] path,IntPtr password);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDF_CloseDocument(IntPtr document);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr FPDF_LoadPage(IntPtr document,int index);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDF_ClosePage(IntPtr page);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDF_RenderPage(IntPtr dc,IntPtr page,int x,int y,int width,int height,int rotate,int flags);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr FPDF_CreateNewDocument();
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr FPDFPage_New(IntPtr document,int index,double width,double height);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr FPDF_NewXObjectFromPage(IntPtr destination,IntPtr source,int page);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr FPDF_NewFormObjectFromXObject(IntPtr form);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDF_CloseXObject(IntPtr form);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDFPageObj_Transform(IntPtr obj,double a,double b,double c,double d,double e,double f);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern void FPDFPage_InsertObject(IntPtr page,IntPtr obj);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern int FPDFPage_GenerateContent(IntPtr page);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern double FPDF_GetPageWidth(IntPtr page);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern double FPDF_GetPageHeight(IntPtr page);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr FPDFPageObj_CreateNewRect(float x,float y,float w,float h);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern int FPDFPageObj_SetFillColor(IntPtr obj,uint r,uint g,uint b,uint a);
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern int FPDFPath_SetDrawMode(IntPtr obj,int fill,int stroke);
+ [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int WriteBlock(IntPtr writer,IntPtr data,uint size);
+ [StructLayout(LayoutKind.Sequential)] struct Writer { public int version; public WriteBlock write; }
+ [DllImport(Library, CallingConvention=CallingConvention.Cdecl)] static extern int FPDF_SaveAsCopy(IntPtr document,ref Writer writer,uint flags);
+ IntPtr document;
+ public NativePdf(string library,string path){
+  if(LoadLibrary(library)==IntPtr.Zero)throw new System.ComponentModel.Win32Exception();
+  FPDF_InitLibrary();
+  document=FPDF_LoadDocument(Encoding.UTF8.GetBytes(path+"\0"),IntPtr.Zero);
+  if(document==IntPtr.Zero){FPDF_DestroyLibrary();throw new Exception("无法打开 PDF 打印源文件");}
+ }
+ public void Draw(Graphics g,int index,RectangleF area,float canvasWidth,float canvasHeight,int paperWidth,int paperHeight){
+  var page=FPDF_LoadPage(document,index);
+  if(page==IntPtr.Zero)throw new Exception("无法加载 PDF 打印页");
+  try{
+   var dc=g.GetHdc();
+   try{
+    float xScale=paperWidth*GetDeviceCaps(dc,88)/(100f*canvasWidth);
+    float yScale=paperHeight*GetDeviceCaps(dc,90)/(100f*canvasHeight);
+    int x=(int)Math.Round(area.X*xScale)-GetDeviceCaps(dc,112),y=(int)Math.Round(area.Y*yScale)-GetDeviceCaps(dc,113);
+    const int ShowAnnotations=0x01,Printing=0x800;
+    FPDF_RenderPage(dc,page,x,y,(int)Math.Round(area.Width*xScale),(int)Math.Round(area.Height*yScale),0,ShowAnnotations|Printing);
+   }finally{g.ReleaseHdc(dc);}
+  }finally{FPDF_ClosePage(page);}
+ }
+ public void Dispose(){FPDF_CloseDocument(document);FPDF_DestroyLibrary();}
+ static void AddForm(IntPtr output,IntPtr page,IntPtr source,int index,RectangleF destination){
+  var sourcePage=FPDF_LoadPage(source,index);
+  if(sourcePage==IntPtr.Zero)throw new Exception("无法加载矢量 PDF 页面");
+  double width,height;
+  try{width=FPDF_GetPageWidth(sourcePage);height=FPDF_GetPageHeight(sourcePage);}finally{FPDF_ClosePage(sourcePage);}
+  var form=FPDF_NewXObjectFromPage(output,source,index);
+  if(form==IntPtr.Zero)throw new Exception("无法导入矢量 PDF 页面");
+  try{
+   var obj=FPDF_NewFormObjectFromXObject(form);
+   if(obj==IntPtr.Zero)throw new Exception("无法创建矢量 PDF 页面对象");
+   FPDFPageObj_Transform(obj,destination.Width/width,0,0,destination.Height/height,destination.X,destination.Y);
+   FPDFPage_InsertObject(page,obj);
+  }finally{FPDF_CloseXObject(form);}
+ }
+ public void Compose(string overlayPath,string outputPath,Sheet[] sheets,SourcePage[] source,bool firstNoteLeft,bool highlights){
+  var overlay=FPDF_LoadDocument(Encoding.UTF8.GetBytes(overlayPath+"\0"),IntPtr.Zero);
+  if(overlay==IntPtr.Zero)throw new Exception("无法加载打印批注");
+  var output=FPDF_CreateNewDocument();
+  if(output==IntPtr.Zero){FPDF_CloseDocument(overlay);throw new Exception("无法创建打印 PDF");}
+  try{
+   for(int i=0;i<sheets.Length;i++){
+    var sheet=sheets[i];var original=source[sheet.page.source_index];
+    var page=FPDFPage_New(output,i,original.width,original.height);
+    if(page==IntPtr.Zero)throw new Exception("无法创建打印页");
+    try{
+     var body=ReaderPrintEngine.FixedBody(sheet,firstNoteLeft,true);
+     float sx=original.width/sheet.page.width,sy=original.height/sheet.page.height;
+     AddForm(output,page,document,sheet.page.source_index,new RectangleF(body.X*sx,original.height-body.Bottom*sy,body.Width*sx,body.Height*sy));
+     if(highlights)foreach(var mark in sheet.page.marks)foreach(var rect in mark.rects){
+      float x=(body.X+rect.X*body.Width/sheet.page.width)*sx;
+      float y=(body.Y+rect.Bottom*body.Height/sheet.page.height)*sy;
+      var obj=FPDFPageObj_CreateNewRect(x,original.height-y,rect.Width*body.Width/sheet.page.width*sx,rect.Height*body.Height/sheet.page.height*sy);
+      if(obj==IntPtr.Zero)throw new Exception("无法创建 PDF 高亮");
+      var color=ReaderPrintEngine.Highlight(mark.mark.color);
+      FPDFPageObj_SetFillColor(obj,color.R,color.G,color.B,color.A);FPDFPath_SetDrawMode(obj,1,0);FPDFPage_InsertObject(page,obj);
+     }
+     AddForm(output,page,overlay,i,new RectangleF(0,0,original.width,original.height));
+     if(FPDFPage_GenerateContent(page)==0)throw new Exception("无法生成打印 PDF 页面");
+    }finally{FPDF_ClosePage(page);}
+   }
+   using(var stream=File.Create(outputPath)){
+    var writer=new Writer{version=1,write=(self,data,size)=>{
+     try{var bytes=new byte[checked((int)size)];Marshal.Copy(data,bytes,0,bytes.Length);stream.Write(bytes,0,bytes.Length);return 1;}catch{return 0;}
+    }};
+    if(FPDF_SaveAsCopy(output,ref writer,0)==0)throw new Exception("无法保存打印 PDF");
+    GC.KeepAlive(writer.write);
+   }
+  }finally{FPDF_CloseDocument(output);FPDF_CloseDocument(overlay);}
+ }
+}
 public static class ReaderPrintEngine {
  static JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue,RecursionLimit=100};}
  static T Read<T>(string path){return Json().Deserialize<T>(File.ReadAllText(path,Encoding.UTF8));}
@@ -64,7 +191,11 @@ public static class ReaderPrintEngine {
    pages.Add(page);
   }return pages;
  }
- static Color Highlight(string name){switch(name){case "green":return Color.FromArgb(80,70,210,100);case "blue":return Color.FromArgb(80,70,160,240);case "pink":return Color.FromArgb(80,240,100,170);default:return Color.FromArgb(90,255,220,50);}}
+ public static Color Highlight(string name){switch(name){case "green":return Color.FromArgb(80,70,210,100);case "blue":return Color.FromArgb(80,70,160,240);case "pink":return Color.FromArgb(80,240,100,170);default:return Color.FromArgb(90,255,220,50);}}
+ public static RectangleF FixedBody(Sheet sheet,bool left,bool notes){
+  int w=sheet.page.width,h=sheet.page.height,side=(int)(w*0.25)+24;
+  return FitRect(w,h,new RectangleF(notes&&left?side:0,0,w-(notes?side:0),h));
+ }
  static List<Sheet> Plan(List<LogicalPage> pages,bool notes,int width,int height,Font noteFont,bool reflow){
   var sheets=new List<Sheet>();
   foreach(var page in pages){
@@ -94,6 +225,21 @@ public static class ReaderPrintEngine {
  }
  static void Paper(string name,out int width,out int height){switch(name){case "A5":width=583;height=827;break;case "Letter":width=850;height=1100;break;case "Legal":width=850;height=1400;break;default:width=827;height=1169;break;}}
  public static void Printers(string directory){var printers=new List<string>();try{foreach(string printer in PrinterSettings.InstalledPrinters)printers.Add(printer);var preferred=new PrinterSettings().PrinterName;if(printers.Remove(preferred))printers.Insert(0,preferred);}catch{}Write(Path.Combine(directory,"printers.json"),printers);}
+ static void DrawAnnotations(Graphics g,ReaderPrintSettings settings,Sheet sheet,RectangleF destination,bool left,int width,int height,int margin,int column,Font noteFont){
+     float sx=destination.Width/sheet.page.width,sy=destination.Height/sheet.page.height;
+     if(settings.highlights)foreach(var mark in sheet.page.marks)using(var brush=new SolidBrush(Highlight(mark.mark.color)))foreach(var rect in mark.rects){g.FillRectangle(brush,destination.X+rect.X*sx,destination.Y+rect.Y*sy,rect.Width*sx,rect.Height*sy);}
+     if(settings.notes){
+      float noteX=left?margin:width-margin-column,cursor=margin+32,remaining=sheet.notes.Sum(n=>n.Height);
+      using(var heading=new Font("Microsoft YaHei",20,FontStyle.Bold,GraphicsUnit.Pixel)){g.DrawString("笔记",heading,Brushes.DimGray,noteX,margin);}
+      foreach(var note in sheet.notes){
+       var anchor=note.mark.rects.FirstOrDefault();float anchorX=destination.X+(left?anchor.Left:anchor.Right)*sx,anchorY=destination.Y+(anchor.Top+anchor.Height/2)*sy;
+       float y=Math.Min(Math.Max(cursor,anchorY),height-margin-remaining);
+       using(var pen=new Pen(Color.FromArgb(160,185,190,198),1.5f)){g.DrawLine(pen,anchorX,anchorY,left?noteX+column:noteX,y+10);}
+       float lineY=y;using(var format=Format())foreach(var line in note.lines){g.DrawString(line,noteFont,Brushes.Black,new PointF(noteX+6,lineY),format);lineY+=noteFont.GetHeight(g)*1.3f;}
+       cursor=y+note.Height;remaining-=note.Height;
+      }
+     }
+ }
  public static void Render(string job,string settingsFile,string directory,int pageStart,int pageCount){
   var source=Read<PrintSource>(job);var settings=Read<ReaderPrintSettings>(settingsFile);
   int pw,ph;Paper(settings.paper,out pw,out ph);if(settings.landscape){int swap=pw;pw=ph;ph=swap;}
@@ -124,18 +270,7 @@ public static class ReaderPrintEngine {
      var imageRect=sheet.page.image_rect;
      var imageDestination=new RectangleF(destination.X+imageRect.X*sx,destination.Y+imageRect.Y*sy,imageRect.Width*sx,imageRect.Height*sy);
      using(var content=Image.FromFile(sheet.page.file)){g.DrawImage(content,imageDestination);}
-     if(settings.highlights)foreach(var mark in sheet.page.marks)using(var brush=new SolidBrush(Highlight(mark.mark.color)))foreach(var rect in mark.rects){g.FillRectangle(brush,destination.X+rect.X*sx,destination.Y+rect.Y*sy,rect.Width*sx,rect.Height*sy);}
-     if(settings.notes){
-      float noteX=left?margin:width-margin-column,cursor=margin+32,remaining=sheet.notes.Sum(n=>n.Height);
-      using(var heading=new Font("Microsoft YaHei",20,FontStyle.Bold,GraphicsUnit.Pixel)){g.DrawString("笔记",heading,Brushes.DimGray,noteX,margin);}
-      foreach(var note in sheet.notes){
-       var anchor=note.mark.rects.FirstOrDefault();float anchorX=destination.X+(left?anchor.Left:anchor.Right)*sx,anchorY=destination.Y+(anchor.Top+anchor.Height/2)*sy;
-       float y=Math.Min(Math.Max(cursor,anchorY),height-margin-remaining);
-       using(var pen=new Pen(Color.FromArgb(160,185,190,198),1.5f)){g.DrawLine(pen,anchorX,anchorY,left?noteX+column:noteX,y+10);}
-       float lineY=y;using(var format=Format())foreach(var line in note.lines){g.DrawString(line,noteFont,Brushes.Black,new PointF(noteX+6,lineY),format);lineY+=noteFont.GetHeight(g)*1.3f;}
-       cursor=y+note.Height;remaining-=note.Height;
-      }
-     }
+     DrawAnnotations(g,settings,sheet,destination,left,width,height,margin,column,noteFont);
      if(source.reflow)using(var footer=new Font("Segoe UI",14,FontStyle.Regular,GraphicsUnit.Pixel)){string label=(i+1)+" / "+sheets.Count;g.DrawString(label,footer,Brushes.Gray,new PointF(width/2f-20,height-margin+4));}
      if(!settings.color){using(var gray=new Bitmap(width,height))using(var gg=Graphics.FromImage(gray))using(var attributes=new ImageAttributes()){
       var matrix=new ColorMatrix(new float[][]{new float[]{.299f,.299f,.299f,0,0},new float[]{.587f,.587f,.587f,0,0},new float[]{.114f,.114f,.114f,0,0},new float[]{0,0,0,1,0},new float[]{0,0,0,0,1}});attributes.SetColorMatrix(matrix);gg.DrawImage(bitmap,new Rectangle(0,0,width,height),0,0,width,height,GraphicsUnit.Pixel,attributes);gg.Flush();using(var copy=(Bitmap)gray.Clone()){g.Clear(Color.White);g.DrawImageUnscaled(copy,0,0);}
@@ -148,9 +283,20 @@ public static class ReaderPrintEngine {
   }
   foreach(var page in pages)page.Dispose();
  }
- public static void Print(string settingsFile,string directory){
+ public static void Print(string job,string settingsFile,string directory,bool native){
   var settings=Read<ReaderPrintSettings>(settingsFile);var names=Read<string[]>(Path.Combine(directory,"pages.json"));int[] pages=Range(settings.range,names.Length);
+  using(var pdf=native?new NativePdf(Environment.GetEnvironmentVariable("HAYAKU_PRINT_PDFIUM"),Environment.GetEnvironmentVariable("HAYAKU_PRINT_PDF")):null)
+  using(var noteFont=new Font("Microsoft YaHei",19,FontStyle.Regular,GraphicsUnit.Pixel))
   using(var document=new PrintDocument()){
+   List<Sheet> sheets=null;
+   if(native){
+    var source=Read<PrintSource>(job);
+    sheets=Plan(Paginate(source,0,0,directory),settings.notes,0,0,noteFont,false);
+   }
+   var output=settings.output;
+   bool compose=native&&settings.notes&&settings.color&&settings.copies==1&&settings.duplex==0&&!String.IsNullOrEmpty(output);
+   string overlayPath=compose?Path.Combine(directory,Guid.NewGuid()+"-notes.pdf"):null;
+   if(compose)settings.output=overlayPath;
    document.DocumentName="HayakuReader";document.PrintController=new StandardPrintController();
    document.PrinterSettings.PrinterName=settings.printer;if(!document.PrinterSettings.IsValid)throw new Exception("打印机不可用");
    if(settings.duplex!=0&&!document.PrinterSettings.CanDuplex)throw new Exception("所选打印机不支持自动双面打印，请选择单面或更换打印机。");
@@ -170,12 +316,37 @@ public static class ReaderPrintEngine {
    int current=0;
    document.QueryPageSettings+=(sender,args)=>setPaper(args.PageSettings,layout[pages[current]]);
    document.PrintPage+=(sender,args)=>{
-    using(var image=Image.FromFile(Path.Combine(directory,names[pages[current]]))){
+    if(native){
+     var sheet=sheets[pages[current]];
+     int width=sheet.page.width,height=sheet.page.height,column=(int)(width*0.25);
+     bool left=settings.first_note_left^(settings.duplex!=0&&current%2==1);
+     var destination=FixedBody(sheet,left,settings.notes);
+     var original=sheet.page.image_rect;
+     float sx=destination.Width/width,sy=destination.Height/height;
+     var area=new RectangleF(destination.X+original.X*sx,destination.Y+original.Y*sy,original.Width*sx,original.Height*sy);
+     if(!compose)pdf.Draw(args.Graphics,sheet.page.source_index,area,width,height,args.PageBounds.Width,args.PageBounds.Height);
+     args.Graphics.TranslateTransform(-args.PageSettings.HardMarginX,-args.PageSettings.HardMarginY);
+     args.Graphics.ScaleTransform(args.PageBounds.Width/(float)width,args.PageBounds.Height/(float)height);
+     bool highlights=settings.highlights;
+     if(compose)settings.highlights=false;
+     try{DrawAnnotations(args.Graphics,settings,sheet,destination,left,width,height,0,column,noteFont);}
+     finally{settings.highlights=highlights;}
+    }else using(var image=Image.FromFile(Path.Combine(directory,names[pages[current]]))){
      args.Graphics.TranslateTransform(-args.PageSettings.HardMarginX,-args.PageSettings.HardMarginY);
      args.Graphics.DrawImage(image,new RectangleF(0,0,args.PageBounds.Width,args.PageBounds.Height));
     }current++;args.HasMorePages=current<pages.Length;
    };
-   document.Print();
+   try{
+    document.Print();
+    if(compose){
+     var source=Read<PrintSource>(job);
+     var result=Path.Combine(Path.GetDirectoryName(output),Guid.NewGuid()+".pdf");
+     try{
+      pdf.Compose(overlayPath,result,pages.Select(i=>sheets[i]).ToArray(),source.pages,settings.first_note_left,settings.highlights);
+      if(File.Exists(output))File.Replace(result,output,null);else File.Move(result,output);
+     }finally{File.Delete(result);}
+    }
+   }finally{if(compose)File.Delete(overlayPath);}
   }
  }
 }
@@ -185,6 +356,7 @@ switch ($Mode) {
     'printers' { [ReaderPrintEngine]::Printers($OutputDirectory) }
     'plan' { [ReaderPrintEngine]::Render($Job, $Settings, $OutputDirectory, 0, 0) }
     'render' { [ReaderPrintEngine]::Render($Job, $Settings, $OutputDirectory, $PageStart, $PageCount) }
-    'print' { [ReaderPrintEngine]::Print($Settings, $OutputDirectory) }
+    'print' { [ReaderPrintEngine]::Print($Job, $Settings, $OutputDirectory, $false) }
+    'print-pdf' { [ReaderPrintEngine]::Print($Job, $Settings, $OutputDirectory, $true) }
     default { throw 'Unknown print operation' }
 }
