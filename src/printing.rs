@@ -91,7 +91,7 @@ struct Prepared {
 }
 enum LayoutKind {
     Pdf(PathBuf),
-    Word(PathBuf, [f32; 2]),
+    Word(PathBuf),
     Flow(rich::RichLayout),
 }
 struct PrintLayout {
@@ -328,7 +328,7 @@ fn build_layout(
 ) -> Result<Arc<PrintLayout>, String> {
     let (_, _, width, height) = page_dimensions(settings);
     let mut pages = Vec::new();
-    let reflow = !matches!(prepared.input, Input::Pdf(_));
+    let reflow = matches!(prepared.input, Input::Flow(..));
     let source_page = |index: usize, width: f32, height: f32, marks: Vec<Mark>| SourcePage {
         image: output
             .join(format!("source-{index:05}.png"))
@@ -415,8 +415,7 @@ fn build_layout(
                     offset += text.encode_utf16().count();
                 }
             }
-            let size = [width as f32 * 72.0 / 150.0, height as f32 * 72.0 / 150.0];
-            let word = crate::word::Word::open_for_print(path, size)?;
+            let word = crate::word::Word::open(path)?;
             let mut offset = 0;
             for (index, &[width, height]) in word.metadata.pages.iter().enumerate() {
                 let runs = word
@@ -431,7 +430,7 @@ fn build_layout(
                     .sum::<usize>();
                 pages.push(source_page(index, width, height, page_marks));
             }
-            LayoutKind::Word(path.clone(), size)
+            LayoutKind::Word(path.clone())
         }
     };
     let source = Source {
@@ -500,9 +499,9 @@ fn render_preview_range_unlocked(
                 }
             }
         }
-        LayoutKind::Word(path, size) => {
+        LayoutKind::Word(path) => {
             if !sources.is_empty() {
-                let word = crate::word::Word::open_for_print(path, *size)?;
+                let word = crate::word::Word::open(path)?;
                 for index in sources {
                     let (width, height, rgba) = word.render_rgba(index, Some(150.0 / 72.0))?;
                     save_image(
@@ -584,6 +583,7 @@ pub fn selected_pages(range: &str, total: usize) -> Result<Vec<usize>, String> {
 pub struct PrintDialog {
     title: String,
     settings: PrintSettings,
+    fixed_pages: bool,
     source_rx: mpsc::Receiver<Result<Arc<Prepared>, String>>,
     prepared: Option<Arc<Prepared>>,
     preview_rx: Option<mpsc::Receiver<Result<Preview, String>>>,
@@ -598,6 +598,7 @@ pub struct PrintDialog {
 
 impl PrintDialog {
     pub fn new(input: Input, title: String, annotations: Vec<Annotation>) -> Self {
+        let fixed_pages = !matches!(input, Input::Flow(..));
         let (tx, source_rx) = mpsc::channel();
         let source_title = title.clone();
         thread::spawn(move || {
@@ -611,6 +612,7 @@ impl PrintDialog {
         Self {
             title,
             settings: PrintSettings::default(),
+            fixed_pages,
             source_rx,
             prepared: None,
             preview_rx: None,
@@ -756,35 +758,41 @@ impl PrintDialog {
                                                     }
                                                 });
                                             ui.end_row();
-                                            ui.label("纸张");
-                                            egui::ComboBox::from_id_salt("paper")
-                                                .width(control_width)
-                                                .truncate()
-                                                .selected_text(&self.settings.paper)
-                                                .show_ui(ui, |ui| {
-                                                    for paper in ["A4", "A5", "Letter", "Legal"] {
-                                                        ui.selectable_value(
-                                                            &mut self.settings.paper,
-                                                            paper.into(),
-                                                            paper,
-                                                        );
-                                                    }
+                                            if self.fixed_pages {
+                                                ui.label("纸张 / 方向");
+                                                ui.label("使用文档页面设置");
+                                                ui.end_row();
+                                            } else {
+                                                ui.label("纸张");
+                                                egui::ComboBox::from_id_salt("paper")
+                                                    .width(control_width)
+                                                    .truncate()
+                                                    .selected_text(&self.settings.paper)
+                                                    .show_ui(ui, |ui| {
+                                                        for paper in ["A4", "A5", "Letter", "Legal"] {
+                                                            ui.selectable_value(
+                                                                &mut self.settings.paper,
+                                                                paper.into(),
+                                                                paper,
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+                                                ui.label("方向");
+                                                ui.horizontal(|ui| {
+                                                    ui.selectable_value(
+                                                        &mut self.settings.landscape,
+                                                        false,
+                                                        "纵向",
+                                                    );
+                                                    ui.selectable_value(
+                                                        &mut self.settings.landscape,
+                                                        true,
+                                                        "横向",
+                                                    );
                                                 });
-                                            ui.end_row();
-                                            ui.label("方向");
-                                            ui.horizontal(|ui| {
-                                                ui.selectable_value(
-                                                    &mut self.settings.landscape,
-                                                    false,
-                                                    "纵向",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut self.settings.landscape,
-                                                    true,
-                                                    "横向",
-                                                );
-                                            });
-                                            ui.end_row();
+                                                ui.end_row();
+                                            }
                                             ui.label("份数");
                                             ui.add(
                                                 egui::DragValue::new(&mut self.settings.copies)
@@ -792,11 +800,15 @@ impl PrintDialog {
                                             );
                                             ui.end_row();
                                             ui.label("页边距");
-                                            ui.add(
-                                                egui::DragValue::new(&mut self.settings.margin_mm)
-                                                    .range(5.0..=30.0)
-                                                    .suffix(" mm"),
-                                            );
+                                            if self.fixed_pages {
+                                                ui.label("使用文档原始页边距");
+                                            } else {
+                                                ui.add(
+                                                    egui::DragValue::new(&mut self.settings.margin_mm)
+                                                        .range(5.0..=30.0)
+                                                        .suffix(" mm"),
+                                                );
+                                            }
                                             ui.end_row();
                                             ui.label("颜色");
                                             ui.checkbox(&mut self.settings.color, "彩色");
@@ -837,7 +849,10 @@ impl PrintDialog {
                                     ui.separator();
                                     ui.label("打印内容");
                                     ui.checkbox(&mut self.settings.highlights, "高亮");
-                                    ui.checkbox(&mut self.settings.notes, "笔记");
+                                    let notes = ui.checkbox(&mut self.settings.notes, "笔记");
+                                    if self.fixed_pages {
+                                        notes.on_hover_text("在原纸张上缩放完整页面，为旁注留出空间；保留原文档分页。");
+                                    }
                                     ui.add_enabled_ui(self.settings.notes, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label("首页笔记栏");
@@ -1230,8 +1245,9 @@ mod tests {
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
         ];
         for index in 0..count {
-            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",5+index*2));
-            let text = format!("BT /F1 18 Tf 72 700 Td (Preview page {}) Tj ET", index + 1);
+            let (width, height) = if index % 2 == 0 { (595, 842) } else { (842, 595) };
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",5+index*2));
+            let text = format!("BT /F1 18 Tf 72 500 Td (Preview page {}) Tj ET", index + 1);
             objects.push(format!(
                 "<< /Length {} >>\nstream\n{text}\nendstream",
                 text.len()
@@ -1284,7 +1300,9 @@ mod tests {
         let metadata: serde_json::Value =
             crate::storage::read_json(&output.join("layout.json")).unwrap();
         assert_eq!(metadata[0]["reflow"], false);
-        assert_eq!(metadata[0]["body_width"], page_dimensions(&settings).0);
+        assert_eq!(metadata[0]["body_width"], 1240);
+        assert_eq!(metadata[1]["body_width"], 1754);
+        assert_eq!(metadata[1]["content_y"], 0);
         if prepared
             .printers
             .iter()
@@ -1302,10 +1320,19 @@ mod tests {
             render_preview_range(&preview, 5, 8).unwrap();
             run_engine(&prepared, "print", &settings_file, &output).unwrap();
             wait_for_pdf_pages(&printed, 3);
+            let result = crate::pdf::PdfDoc::open(&printed).unwrap();
+            for ([width, height], (expected_width, expected_height)) in result
+                .page_sizes()
+                .iter()
+                .zip([(842.0, 595.0), (595.0, 842.0), (842.0, 595.0)])
+            {
+                assert!((width - expected_width).abs() < 3.0);
+                assert!((height - expected_height).abs() < 3.0);
+            }
         }
     }
     #[test]
-    fn word_reflows_to_note_column_width_without_shrinking_the_document_font() {
+    fn word_preserves_document_geometry_and_margins_with_notes() {
         use std::io::Write;
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join("reflow.docx");
@@ -1326,7 +1353,7 @@ mod tests {
         }
         let paragraphs=(0..100).map(|index|format!("<w:p><w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr><w:t>Paragraph {index:03}: Word text is rewrapped at its original font size when a notes column is enabled. Additional text verifies that the narrower column creates more lines without scaling the type. The next sentence keeps pagination measurable at different page margins.</w:t></w:r></w:p>")).collect::<String>();
         zip.start_file("word/document.xml", options).unwrap();
-        write!(zip,"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{paragraphs}<w:sectPr/></w:body></w:document>").unwrap();
+        write!(zip,"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{paragraphs}<w:sectPr><w:pgSz w:w=\"15840\" w:h=\"12240\" w:orient=\"landscape\"/><w:pgMar w:left=\"1440\" w:right=\"720\" w:top=\"1080\" w:bottom=\"1440\"/></w:sectPr></w:body></w:document>").unwrap();
         zip.finish().unwrap();
         let prepared = prepare(Input::Word(path.clone()), "Word".into(), Vec::new(), 19.0).unwrap();
         let wide_dir = prepared.dir.path().join("word-wide");
@@ -1336,24 +1363,24 @@ mod tests {
         let wide_settings = PrintSettings::default();
         let narrow_settings = PrintSettings {
             notes: true,
+            paper: "A5".into(),
+            landscape: true,
+            margin_mm: 30.0,
             ..Default::default()
         };
         let wide = build_layout(&prepared, &wide_settings, &wide_dir).unwrap();
         let narrow = build_layout(&prepared, &narrow_settings, &narrow_dir).unwrap();
-        assert!(wide.source.reflow && narrow.source.reflow);
-        assert!(narrow.source.pages[0].width < wide.source.pages[0].width);
-        assert!(narrow.source.pages.len() > wide.source.pages.len());
-        let (LayoutKind::Word(_, wide_size), LayoutKind::Word(_, narrow_size)) =
-            (&wide.kind, &narrow.kind)
-        else {
-            panic!("Word layouts expected")
-        };
-        let wide_word = crate::word::Word::open_for_print(&path, *wide_size).unwrap();
-        let narrow_word = crate::word::Word::open_for_print(&path, *narrow_size).unwrap();
-        assert_eq!(
-            wide_word.text_runs(0).unwrap()[0].size,
-            narrow_word.text_runs(0).unwrap()[0].size
-        );
+        assert!(!wide.source.reflow && !narrow.source.reflow);
+        let original = crate::word::Word::open(&path).unwrap();
+        assert_eq!(original.metadata.pages[0], [792.0, 612.0]);
+        assert_eq!(wide.source.pages.len(), original.metadata.pages.len());
+        assert_eq!(narrow.source.pages.len(), original.metadata.pages.len());
+        for (page, size) in narrow.source.pages.iter().zip(&original.metadata.pages) {
+            assert_eq!([page.width, page.height], *size);
+        }
+        let first_run = &original.text_runs(0).unwrap()[0];
+        assert!(first_run.left >= 72.0);
+        assert!((first_run.top - 54.0).abs() < 3.0, "top: {}", first_run.top);
         assert_eq!(png_count(&wide_dir, "source-"), 0);
         assert_eq!(png_count(&narrow_dir, "source-"), 0);
     }
@@ -1413,6 +1440,7 @@ mod tests {
         let mut dialog = PrintDialog {
             title: "很长的文档标题".repeat(20),
             settings: settings.clone(),
+            fixed_pages: false,
             source_rx,
             prepared: Some(Arc::clone(&prepared)),
             preview_rx: None,
