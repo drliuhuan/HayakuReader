@@ -21,7 +21,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub enum Restart {
     Installed,
-    Update { executable: PathBuf },
+    Update { executable: PathBuf, version: String },
 }
 
 #[derive(Clone, Debug)]
@@ -817,7 +817,10 @@ pub fn download_and_stage_update(
         let exe = data.join(format!("update-{}.exe", Uuid::new_v4()));
         file.as_file().sync_all().map_err(|e| e.to_string())?;
         file.persist(&exe).map_err(|e| e.to_string())?;
-        Ok(Restart::Update { executable: exe })
+        Ok(Restart::Update {
+            executable: exe,
+            version: release.tag_name.clone(),
+        })
     })();
     if let Ok(mut slot) = progress_slot.lock() {
         *slot = None;
@@ -994,9 +997,9 @@ pub fn restart(request: Restart) -> io::Result<()> {
         Restart::Installed => {
             Command::new(installed_path()?).arg("--relaunch").spawn()?;
         }
-        Restart::Update { executable } => {
+        Restart::Update { executable, version } => {
             Command::new(executable)
-                .args(["--apply-update", VERSION])
+                .args(["--apply-update", &version])
                 .spawn()?;
         }
     }
